@@ -33,6 +33,10 @@ const ModelViewer3D: React.FC = () => {
   const [autoRotate, setAutoRotate] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
 
+  // refs to manage listener and timeout so we can reliably clean them up
+  const loadListenerRef = React.useRef<((e?: Event) => void) | null>(null);
+  const fallbackTimeoutRef = React.useRef<number | null>(null);
+
   const model = MODELS[modelIndex];
 
   const resetCamera = () => {
@@ -54,7 +58,7 @@ const ModelViewer3D: React.FC = () => {
     const isIOS = /iPhone|iPad|iPod/.test(ua) && !("MSStream" in window);
     const isAndroid = /Android/.test(ua);
 
-    // Prefer the model-viewer AR flow (enterAR). If not available, use platform fallbacks.
+    // Prefer model-viewer's enterAR()
     try {
       if (typeof (el as any).enterAR === "function") {
         await (el as any).enterAR();
@@ -64,7 +68,6 @@ const ModelViewer3D: React.FC = () => {
       // ignore and continue to fallbacks
     }
 
-    // iOS Quick Look fallback
     if (isIOS && model.usdz) {
       const a = document.createElement("a");
       a.setAttribute("rel", "ar");
@@ -76,7 +79,6 @@ const ModelViewer3D: React.FC = () => {
       return;
     }
 
-    // Android Scene Viewer fallback
     if (isAndroid && model.glb) {
       const sceneViewerUrl = `https://arvr.google.com/scene-viewer/1.0?file=${encodeURIComponent(
         model.glb
@@ -85,13 +87,12 @@ const ModelViewer3D: React.FC = () => {
       return;
     }
 
-    // Generic fallback: open GLB as last resort
     if (model.glb) {
       window.open(model.glb, "_blank");
     }
   };
 
-  // When modelIndex or autoRotate changes, ensure model-viewer has the correct auto-rotate attribute.
+  // Keep auto-rotate attribute in sync when modelIndex/autoRotate changes
   React.useEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -105,6 +106,20 @@ const ModelViewer3D: React.FC = () => {
     return () => clearTimeout(t);
   }, [modelIndex, autoRotate]);
 
+  const clearPending = () => {
+    const el = ref.current;
+    if (el && loadListenerRef.current) {
+      try {
+        el.removeEventListener("load", loadListenerRef.current);
+      } catch {}
+      loadListenerRef.current = null;
+    }
+    if (fallbackTimeoutRef.current) {
+      window.clearTimeout(fallbackTimeoutRef.current);
+      fallbackTimeoutRef.current = null;
+    }
+  };
+
   // Swap models imperatively on the existing <model-viewer> element to avoid remount hangs.
   const swapModel = (idx: number) => {
     if (idx === modelIndex) return;
@@ -114,12 +129,11 @@ const ModelViewer3D: React.FC = () => {
       return;
     }
 
-    // Prevent multiple simultaneous swaps
     if (loading) return;
 
     const next = MODELS[idx];
 
-    // Pause auto-rotate during loading to keep things stable
+    // Pause auto-rotate during swap
     const hadAuto = autoRotate;
     if (hadAuto) {
       try {
@@ -129,17 +143,12 @@ const ModelViewer3D: React.FC = () => {
 
     setLoading(true);
 
-    // Clean previous listener if any
-    const cleanupLoadListener = () => {
-      try {
-        el.removeEventListener("load", onLoaded);
-      } catch {}
-    };
+    // Clean previous listeners/timeouts
+    clearPending();
 
-    // Handler when model-viewer fires 'load' event
+    // Define a load handler and store it in a ref so we can remove it reliably
     const onLoaded = () => {
-      cleanupLoadListener();
-      // restore auto-rotate if it was on
+      clearPending();
       if (hadAuto) {
         try {
           el.setAttribute("auto-rotate", "");
@@ -149,27 +158,59 @@ const ModelViewer3D: React.FC = () => {
       setModelIndex(idx);
     };
 
-    // Attach listener then update src attributes to start loading
-    el.addEventListener("load", onLoaded);
+    loadListenerRef.current = onLoaded;
 
-    // Update the src attributes imperatively: this avoids unmounting the element.
     try {
-      el.src = next.glb;
-      el.setAttribute("ios-src", next.usdz);
-      // Also try calling load() if available on the element
-      if (typeof (el as any).load === "function") {
-        (el as any).load();
-      }
+      // Force a "clear" of the previous model to avoid model-viewer getting stuck.
+      try {
+        el.removeAttribute("src");
+        el.removeAttribute("ios-src");
+        // some browsers need a short delay to fully unload before loading a new src
+      } catch {}
+
+      // Attach listener before setting new src to catch the load event
+      el.addEventListener("load", onLoaded);
+
+      // Small delay to ensure the attribute removal takes effect in the element's internals
+      window.setTimeout(() => {
+        try {
+          // Set the new model sources and try to trigger load()
+          el.setAttribute("src", next.glb);
+          el.setAttribute("ios-src", next.usdz);
+          if (typeof (el as any).load === "function") {
+            (el as any).load();
+          }
+        } catch (e) {
+          // If this fails, fallback to directly updating state so the JSX re-renders the element
+          try {
+            clearPending();
+            setLoading(false);
+            setModelIndex(idx);
+            if (hadAuto) {
+              setTimeout(() => setAutoRotate(true), 50);
+            }
+          } catch {}
+        }
+      }, 50);
     } catch (e) {
-      // If something goes wrong, clean up and fallback to state-based swap
-      cleanupLoadListener();
+      // On any error, fall back to state-based swap
+      clearPending();
       setLoading(false);
       setModelIndex(idx);
+      if (hadAuto) {
+        setTimeout(() => setAutoRotate(true), 50);
+      }
+      return;
     }
 
-    // Fallback timeout: if 'load' doesn't fire within N ms, consider it loaded to unblock UI.
-    const fallback = window.setTimeout(() => {
-      cleanupLoadListener();
+    // Fallback: if load doesn't fire, unblock after timeout
+    fallbackTimeoutRef.current = window.setTimeout(() => {
+      if (loadListenerRef.current) {
+        try {
+          el.removeEventListener("load", loadListenerRef.current);
+        } catch {}
+        loadListenerRef.current = null;
+      }
       if (hadAuto) {
         try {
           el.setAttribute("auto-rotate", "");
@@ -177,18 +218,8 @@ const ModelViewer3D: React.FC = () => {
       }
       setLoading(false);
       setModelIndex(idx);
+      fallbackTimeoutRef.current = null;
     }, 15000);
-
-    // When onLoaded runs we should clear fallback
-    const originalOnLoaded = onLoaded;
-    const wrappedOnLoaded = () => {
-      window.clearTimeout(fallback);
-      originalOnLoaded();
-    };
-
-    // Replace listener with wrapped one to clear timeout
-    el.removeEventListener("load", onLoaded);
-    el.addEventListener("load", wrappedOnLoaded);
   };
 
   return (
