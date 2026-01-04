@@ -31,6 +31,7 @@ const ModelViewer3D: React.FC = () => {
   const ref = React.useRef<any>(null);
   const [modelIndex, setModelIndex] = React.useState(0);
   const [autoRotate, setAutoRotate] = React.useState(false);
+  const [loading, setLoading] = React.useState(false);
 
   const model = MODELS[modelIndex];
 
@@ -38,12 +39,9 @@ const ModelViewer3D: React.FC = () => {
     const el = ref.current;
     if (!el) return;
     try {
-      // set camera-orbit to the initial value and jump camera to the goal
       el.setAttribute("camera-orbit", initialCameraOrbit);
-      // jumpCameraToGoal is part of the model-viewer API; use any cast to avoid TS errors
       (el as any).jumpCameraToGoal();
     } catch (e) {
-      // If the method is not available for some reason, fallback by setting the attribute
       el.cameraOrbit = initialCameraOrbit;
     }
   };
@@ -56,7 +54,7 @@ const ModelViewer3D: React.FC = () => {
     const isIOS = /iPhone|iPad|iPod/.test(ua) && !("MSStream" in window);
     const isAndroid = /Android/.test(ua);
 
-    // 1) Try model-viewer's enterAR() first (works for WebXR / integrated flows)
+    // Prefer the model-viewer AR flow (enterAR). If not available, use platform fallbacks.
     try {
       if (typeof (el as any).enterAR === "function") {
         await (el as any).enterAR();
@@ -66,21 +64,19 @@ const ModelViewer3D: React.FC = () => {
       // ignore and continue to fallbacks
     }
 
-    // 2) iOS Quick Look fallback: open the .usdz with rel="ar"
+    // iOS Quick Look fallback
     if (isIOS && model.usdz) {
       const a = document.createElement("a");
       a.setAttribute("rel", "ar");
       a.setAttribute("href", model.usdz);
-      // target _blank to ensure Quick Look is invoked
       a.setAttribute("target", "_blank");
-      // append/click then remove
       document.body.appendChild(a);
       a.click();
       a.remove();
       return;
     }
 
-    // 3) Android Scene Viewer fallback: open the Scene Viewer URL (preferred for Android)
+    // Android Scene Viewer fallback
     if (isAndroid && model.glb) {
       const sceneViewerUrl = `https://arvr.google.com/scene-viewer/1.0?file=${encodeURIComponent(
         model.glb
@@ -89,21 +85,16 @@ const ModelViewer3D: React.FC = () => {
       return;
     }
 
-    // 4) Generic fallback: try Scene Viewer URL (may download on desktop, but best-effort)
+    // Generic fallback: open GLB as last resort
     if (model.glb) {
-      const sceneViewerUrl = `https://arvr.google.com/scene-viewer/1.0?file=${encodeURIComponent(
-        model.glb
-      )}&mode=ar_preferred`;
-      window.open(sceneViewerUrl, "_blank");
-      return;
+      window.open(model.glb, "_blank");
     }
   };
 
-  // When model changes, pause auto-rotate briefly then reapply setting to ensure a smooth switch.
+  // When modelIndex or autoRotate changes, ensure model-viewer has the correct auto-rotate attribute.
   React.useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    // small timeout to let model load
     const t = setTimeout(() => {
       if (autoRotate) {
         el.setAttribute("auto-rotate", "");
@@ -114,17 +105,106 @@ const ModelViewer3D: React.FC = () => {
     return () => clearTimeout(t);
   }, [modelIndex, autoRotate]);
 
+  // Swap models imperatively on the existing <model-viewer> element to avoid remount hangs.
+  const swapModel = (idx: number) => {
+    if (idx === modelIndex) return;
+    const el = ref.current;
+    if (!el) {
+      setModelIndex(idx);
+      return;
+    }
+
+    // Prevent multiple simultaneous swaps
+    if (loading) return;
+
+    const next = MODELS[idx];
+
+    // Pause auto-rotate during loading to keep things stable
+    const hadAuto = autoRotate;
+    if (hadAuto) {
+      try {
+        el.removeAttribute("auto-rotate");
+      } catch {}
+    }
+
+    setLoading(true);
+
+    // Clean previous listener if any
+    const cleanupLoadListener = () => {
+      try {
+        el.removeEventListener("load", onLoaded);
+      } catch {}
+    };
+
+    // Handler when model-viewer fires 'load' event
+    const onLoaded = () => {
+      cleanupLoadListener();
+      // restore auto-rotate if it was on
+      if (hadAuto) {
+        try {
+          el.setAttribute("auto-rotate", "");
+        } catch {}
+      }
+      setLoading(false);
+      setModelIndex(idx);
+    };
+
+    // Attach listener then update src attributes to start loading
+    el.addEventListener("load", onLoaded);
+
+    // Update the src attributes imperatively: this avoids unmounting the element.
+    try {
+      el.src = next.glb;
+      el.setAttribute("ios-src", next.usdz);
+      // Also try calling load() if available on the element
+      if (typeof (el as any).load === "function") {
+        (el as any).load();
+      }
+    } catch (e) {
+      // If something goes wrong, clean up and fallback to state-based swap
+      cleanupLoadListener();
+      setLoading(false);
+      setModelIndex(idx);
+    }
+
+    // Fallback timeout: if 'load' doesn't fire within N ms, consider it loaded to unblock UI.
+    const fallback = window.setTimeout(() => {
+      cleanupLoadListener();
+      if (hadAuto) {
+        try {
+          el.setAttribute("auto-rotate", "");
+        } catch {}
+      }
+      setLoading(false);
+      setModelIndex(idx);
+    }, 15000);
+
+    // When onLoaded runs we should clear fallback
+    const originalOnLoaded = onLoaded;
+    const wrappedOnLoaded = () => {
+      window.clearTimeout(fallback);
+      originalOnLoaded();
+    };
+
+    // Replace listener with wrapped one to clear timeout
+    el.removeEventListener("load", onLoaded);
+    el.addEventListener("load", wrappedOnLoaded);
+  };
+
   return (
     <div className="max-w-4xl mx-auto p-4">
       <div className="flex flex-col md:flex-row gap-4">
         <div className="flex-1 bg-white rounded-lg shadow p-4">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-lg font-semibold">Visualizador 3D</h2>
-            <div className="text-sm text-gray-500">{MODELS[modelIndex].name}</div>
+            <div className="text-sm text-gray-500">
+              {MODELS[modelIndex].name}
+              {loading && <span className="ml-2 text-xs text-gray-400">Carregando…</span>}
+            </div>
           </div>
 
           <div className="w-full aspect-[16/10] bg-gray-200 rounded overflow-hidden">
-            {/* model-viewer element */}
+            {/* model-viewer element (kept mounted and updated imperatively for smooth swaps) */}
             <model-viewer
               ref={ref}
               src={model.glb}
@@ -155,12 +235,13 @@ const ModelViewer3D: React.FC = () => {
               {MODELS.map((m, idx) => (
                 <button
                   key={m.id}
-                  onClick={() => setModelIndex(idx)}
-                  className={`text-left px-3 py-2 rounded ${
+                  onClick={() => swapModel(idx)}
+                  disabled={loading}
+                  className={`text-left px-3 py-2 rounded transition ${
                     idx === modelIndex
                       ? "bg-blue-600 text-white"
                       : "bg-gray-100 text-gray-700 hover:bg-gray-200"
-                  }`}
+                  } ${loading ? "opacity-60 cursor-not-allowed" : ""}`}
                 >
                   {m.name}
                 </button>
