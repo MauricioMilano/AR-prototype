@@ -1,12 +1,14 @@
 /**
- * Lightweight TypeScript declaration for the <model-viewer> web component.
- * Only includes the props we use in the app. This prevents TSX errors when
- * using the custom element in React + TypeScript.
+ * Ensure TypeScript accepts the <model-viewer> custom element in TSX.
+ * This performs a global augmentation for JSX.IntrinsicElements.
  */
 
-declare namespace JSX {
-  interface IntrinsicElements {
-    "model-viewer": any; // Use any to keep the prototype simple. If needed, expand with explicit props.
+declare global {
+  namespace JSX {
+    interface IntrinsicElements {
+      // Using `any` keeps the declaration small and flexible for this prototype.
+      "model-viewer": any;
+    }
   }
 }
 
