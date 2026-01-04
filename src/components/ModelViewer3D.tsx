@@ -51,12 +51,51 @@ const ModelViewer3D: React.FC = () => {
   const openAR = async () => {
     const el = ref.current;
     if (!el) return;
+
+    const ua = navigator.userAgent || "";
+    const isIOS = /iPhone|iPad|iPod/.test(ua) && !("MSStream" in window);
+    const isAndroid = /Android/.test(ua);
+
+    // 1) Try model-viewer's enterAR() first (works for WebXR / integrated flows)
     try {
-      // enterAR() triggers the AR flow (Quick Look on iOS, Scene Viewer on Android / WebXR)
-      await (el as any).enterAR();
-    } catch (e) {
-      // If enterAR is not available, open the model file directly (best-effort fallback)
-      window.open(model.glb, "_blank");
+      if (typeof (el as any).enterAR === "function") {
+        await (el as any).enterAR();
+        return;
+      }
+    } catch (err) {
+      // ignore and continue to fallbacks
+    }
+
+    // 2) iOS Quick Look fallback: open the .usdz with rel="ar"
+    if (isIOS && model.usdz) {
+      const a = document.createElement("a");
+      a.setAttribute("rel", "ar");
+      a.setAttribute("href", model.usdz);
+      // target _blank to ensure Quick Look is invoked
+      a.setAttribute("target", "_blank");
+      // append/click then remove
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+
+    // 3) Android Scene Viewer fallback: open the Scene Viewer URL (preferred for Android)
+    if (isAndroid && model.glb) {
+      const sceneViewerUrl = `https://arvr.google.com/scene-viewer/1.0?file=${encodeURIComponent(
+        model.glb
+      )}&mode=ar_preferred`;
+      window.open(sceneViewerUrl, "_blank");
+      return;
+    }
+
+    // 4) Generic fallback: try Scene Viewer URL (may download on desktop, but best-effort)
+    if (model.glb) {
+      const sceneViewerUrl = `https://arvr.google.com/scene-viewer/1.0?file=${encodeURIComponent(
+        model.glb
+      )}&mode=ar_preferred`;
+      window.open(sceneViewerUrl, "_blank");
+      return;
     }
   };
 
